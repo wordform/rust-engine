@@ -1,0 +1,129 @@
+name: Apply zip and test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-zip
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Unzip uploaded files
+        run: |
+          cat > "$RUNNER_TEMP/apply.py" <<'PY'
+          import glob, os, re, shutil, sys, zipfile
+
+          SKIP = {'.git', '.github', '__MACOSX', 'target', '.DS_Store'}
+          KEEP_TOP = {'src', 'tests', 'docs', 'examples', 'benches'}
+          summary = open(os.environ.get('GITHUB_STEP_SUMMARY', os.devnull), 'a')
+
+          def say(text):
+              print(text)
+              summary.write(text + '\n\n')
+
+          def natural(name):
+              return [int(p) if p.isdigit() else p for p in re.split(r'(\d+)', name)]
+
+          def safe(path):
+              parts = path.split('/')
+              return (not path.startswith('/') and '\\' not in path
+                      and '..' not in parts and not SKIP.intersection(parts))
+
+          failed = False
+          for zip_name in sorted(glob.glob('*.zip'), key=natural):
+              try:
+                  with zipfile.ZipFile(zip_name) as z:
+                      if z.testzip() is not None:
+                          raise ValueError('corrupt entry')
+                      names = [n for n in z.namelist() if not n.endswith('/')
+                               and not n.startswith('__MACOSX/')]
+                      # Drop a single wrapper folder such as "task-001/".
+                      tops = {n.split('/')[0] for n in names}
+                      prefix = ''
+                      if len(tops) == 1 and all('/' in n for n in names):
+                          top = next(iter(tops))
+                          if top not in KEEP_TOP | SKIP:
+                              prefix = top + '/'
+                      files, deletes = {}, []
+                      for n in names:
+                          path = n[len(prefix):]
+                          if path == 'DELETE.txt':
+                              deletes = z.read(n).decode('utf-8').split('\n')
+                          elif safe(path):
+                              files[path] = z.read(n)
+                          else:
+                              say(f'Skipped `{path}` from {zip_name}')
+                      if not files and not deletes:
+                          raise ValueError('nothing to apply')
+                  for path in (d.strip() for d in deletes):
+                      if path and safe(path) and os.path.isfile(path):
+                          os.remove(path)
+                          say(f'Deleted `{path}`')
+                  for path, data in files.items():
+                      os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+                      with open(path, 'wb') as out:
+                          out.write(data)
+                  say(f'**Applied {zip_name}:** ' + ', '.join(sorted(files)))
+              except Exception as error:
+                  failed = True
+                  say(f'**BAD ZIP {zip_name}:** {error}. Nothing from it was kept.')
+              os.remove(zip_name)
+
+          if failed:
+              open(os.path.join(os.environ['RUNNER_TEMP'], 'bad_zip'), 'w').close()
+          PY
+          python3 -I "$RUNNER_TEMP/apply.py"
+
+      - name: Commit the files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "Apply uploaded zip (run ${{ github.run_number }})"
+            git pull --rebase
+            git push
+          fi
+
+      - name: Test and build
+        run: |
+          set -o pipefail
+          if [ -f "$RUNNER_TEMP/bad_zip" ]; then
+            echo "A zip was bad. See the summary."
+            exit 1
+          fi
+          if [ ! -f Cargo.toml ]; then
+            echo "No Cargo.toml yet. Nothing to test." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          run() {
+            if ! "$@" 2>&1 | tee "$RUNNER_TEMP/log.txt"; then
+              {
+                echo "### FAILED: $*"
+                echo "Copy this into your next AI session:"
+                echo '```'
+                tail -n 150 "$RUNNER_TEMP/log.txt"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          }
+          python3 -I -c "import sys,tomllib; d=tomllib.load(open('Cargo.toml','rb')); sys.exit('Cargo.toml has dependencies' if d.get('dependencies') else 0)"
+          rustup target add wasm32-unknown-unknown
+          run cargo test
+          run cargo build --release --target wasm32-unknown-unknown
+          echo "### PASSED: tests and wasm build" >> "$GITHUB_STEP_SUMMARY"
