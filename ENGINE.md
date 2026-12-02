@@ -76,7 +76,7 @@ The owner says "Do Task N". Do only that task, **in order**. About 500 lines eac
 Upload this file, plus (from Task 2) `src/API.md`, `src/lib.rs`, the module being changed, and the modules listed under the phase heading. If another file is needed, ask for it.
 
 ### Phase 0: Foundations
-- [ ] **1.** `math`: Cargo.toml (no dependencies, cdylib + rlib), lib.rs, API.md, Vec2, Rect, tolerances
+- [x] **1.** `math`: Cargo.toml (no dependencies, cdylib + rlib), lib.rs, API.md, Vec2, Rect, tolerances
 - [ ] **2.** `math`: Affine; robust orientation predicate
 - [ ] **3.** `math`: own deterministic sin, cos, atan2, pow; polynomial root solvers
 - [ ] **4.** `path`: anchors, handle types, subpaths

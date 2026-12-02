@@ -1,0 +1,15 @@
+[package]
+name = "vector_engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure-Rust vector engine: no dependencies, wasm32-unknown-unknown + native"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
