@@ -1,6 +1,6 @@
 # API.md: index of public functions
 
-Units: points. Geometry is `f64`. Updated every session (last: Task 2).
+Units: points. Geometry is `f64`. Updated every session (last: Task 3).
 
 ## math (src/math.rs)
 
@@ -59,7 +59,7 @@ Units: points. Geometry is `f64`. Updated every session (last: Task 2).
 Layout as PDF/SVG `[a b c d e f]`: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`; `e`, `f` in points. Positive rotation is counter-clockwise (y up).
 - `Affine::IDENTITY`, `Affine::new(a, b, c, d, e, f)`
 - `Affine::translation(v: Vec2)`, `Affine::scale(sx, sy)` (not validated), `Affine::scale_about(sx, sy, center: Vec2)`, `Affine::shear(kx, ky)` (`x' = x + kx*y`, `y' = y + ky*x`, factors not angles)
-- `Affine::rotation_cos_sin(cos, sin) -> Option<Affine>`: rotation about origin, pair normalized; `None` if zero-length or not finite. `Affine::rotation_about_cos_sin(cos, sin, center: Vec2) -> Option<Affine>`. (Angle-based rotation arrives with own sin/cos, Task 3.)
+- `Affine::rotation_cos_sin(cos, sin) -> Option<Affine>`: rotation about origin, pair normalized; `None` if zero-length or not finite. `Affine::rotation_about_cos_sin(cos, sin, center: Vec2) -> Option<Affine>`. `Affine::rotation(angle: f64) -> Option<Affine>`: counter-clockwise about the origin, angle in radians, via deterministic `sin_cos`; `None` if the angle is NaN, infinite or `|angle| > TRIG_MAX_ARG`. `Affine::rotation_about(angle: f64, center: Vec2) -> Option<Affine>`: same about `center` (points).
 - `apply(&self, p: Vec2) -> Vec2` (points), `apply_vector(&self, v: Vec2) -> Vec2` (no translation)
 - `then(&self, next: &Affine) -> Affine`: applies `self` first, then `next`
 - `determinant(&self) -> f64` (exact products), `determinant_sign(&self) -> Option<i32>` (exact; `None` if not finite), `is_orientation_reversing(&self) -> bool` (exact `det < 0`)
@@ -68,6 +68,24 @@ Layout as PDF/SVG `[a b c d e f]`: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`; `
 - `to_array(&self) -> [f64; 6]`, `Affine::from_array([f64; 6]) -> Affine`, `Affine::from_slice(&[f64]) -> Option<Affine>` (length must be 6); order `[a, b, c, d, e, f]`
 - `transform_rect(&self, r: &Rect) -> Rect`: bounds of the transformed corners; `Rect::EMPTY` if `r` is empty or any corner is not finite
 - Operators: `Affine * Affine` (matrix product: right operand acts first, so `(n * m).apply(p) == n.apply(m.apply(p))`), `Affine * Vec2` (= `apply`)
+
+### Deterministic elementary functions (own code, no libm; bit-identical on every device)
+Only `+ - * /`, `sqrt`, `floor` and bit operations are used. Accuracy is about 1-2 ulp unless noted.
+- Constants: `PI`, `FRAC_PI_2`, `TAU` (radians); `TRIG_MAX_ARG` = 1e8 (largest `|x|` accepted by `sin`/`cos`)
+- `sin(x: f64) -> f64`, `cos(x: f64) -> f64`, `sin_cos(x: f64) -> (f64, f64)`: `x` in radians; NaN if `x` is NaN, infinite or `|x| > TRIG_MAX_ARG`; `sin(-0.0)` is `-0.0`
+- `atan(x: f64) -> f64`: radians in `[-pi/2, pi/2]`; `atan(+-inf) = +-pi/2`
+- `atan2(y: f64, x: f64) -> f64`: radians in `[-pi, pi]`; C99 special cases (signed zeros, infinities); NaN if either is NaN; ratio under/overflow safe
+- `exp(x: f64) -> f64`: overflows to `+inf` above about 709.78, gives subnormals down to about -745, `0.0` below
+- `ln(x: f64) -> f64`: natural log; `ln(+-0.0) = -inf`, NaN for negative or NaN; subnormal input handled
+- `pow(x: f64, y: f64) -> f64`: C99 special cases (`pow(x, 0) = 1`, `pow(1, y) = 1`); negative base only with an integer exponent, else NaN; accuracy about 1e-15 relative for integer `|y| <= 16`, about 1e-16 * (1 + `|y ln x|`) otherwise; may be off by a few ulps of `y ln|x|` at the overflow edge
+
+### Polynomial root solvers (real roots only)
+- `MAX_POLY_DEGREE` = 8
+- `Roots` (Copy, fixed capacity, no allocation): `Roots::EMPTY`, `as_slice(&self) -> &[f64]` (ascending, no duplicates), `len(&self) -> usize`, `is_empty(&self) -> bool`
+- `solve_quadratic(a: f64, b: f64, c: f64) -> Roots`: roots of `a x^2 + b x + c`; cancellation-free, scaled against overflow/underflow; a leading zero lowers the degree; double root reported once; roots that overflow `f64` are dropped; non-finite input gives empty
+- `solve_cubic(a, b, c, d) -> Roots`, `solve_quartic(a, b, c, d, e) -> Roots`: highest power first; use `solve_poly`
+- `solve_poly(coeffs: &[f64]) -> Option<Roots>`: `coeffs[0] + coeffs[1] x + ...` (ascending powers, unitless), all real roots; `None` if a coefficient is NaN/infinite or the degree exceeds `MAX_POLY_DEGREE` (exactly-zero leading coefficients are dropped first); zero polynomial and constants give `Some` empty. Method: derivative bracketing plus bit bisection (closed form only for degree <= 2). Roots within about 1e-8 relative of a multiple root may merge. No fill rule applies.
+- `solve_poly_in(coeffs: &[f64], lo: f64, hi: f64) -> Option<Roots>`: same, only roots in `[lo, hi]` (infinite bounds allowed; `lo > hi` gives empty; NaN bound gives `None`)
 
 ## lib (src/lib.rs): C ABI
 All functions return `i32` codes where noted: `0 = OK`, negative = error.

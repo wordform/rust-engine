@@ -78,7 +78,7 @@ Upload this file, plus (from Task 2) `src/API.md`, `src/lib.rs`, the module bein
 ### Phase 0: Foundations
 - [x] **1.** `math`: Cargo.toml (no dependencies, cdylib + rlib), lib.rs, API.md, Vec2, Rect, tolerances
 - [x] **2.** `math`: Affine; robust orientation predicate
-- [ ] **3.** `math`: own deterministic sin, cos, atan2, pow; polynomial root solvers
+- [x] **3.** `math`: own deterministic sin, cos, atan2, pow; polynomial root solvers
 - [ ] **4.** `path`: anchors, handle types, subpaths
 - [ ] **5.** `path`: compound paths, fill rules, transforms, bounds
 - [ ] **6.** `path`: validation, reverse, point containment

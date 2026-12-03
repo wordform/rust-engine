@@ -18,19 +18,37 @@
 //!   fn diff_of_products(a,b,c,d)->f64   a*b - c*d with exactly computed products
 //!   struct Affine {a,b,c,d,e,f} ([a b c d e f] = PDF/SVG layout; e,f in points); IDENTITY, new,
 //!       translation, scale, scale_about, shear, rotation_cos_sin, rotation_about_cos_sin,
+//!       rotation(angle), rotation_about(angle, center),
 //!       apply, apply_vector, then, determinant, determinant_sign, is_orientation_reversing,
 //!       inverse, is_invertible, is_finite, is_identity, translation_part, approx_eq,
 //!       to_array, from_array, from_slice, transform_rect; operators Affine*Affine, Affine*Vec2
+//!   consts PI, FRAC_PI_2, TAU, TRIG_MAX_ARG (1e8 rad), MAX_POLY_DEGREE (8)
+//!   fn sin(x), cos(x), sin_cos(x)->(sin,cos)   radians; own deterministic code (no libm); NaN if non-finite or |x|>TRIG_MAX_ARG
+//!   fn atan(x), atan2(y,x)                     radians in [-pi/2,pi/2] / [-pi,pi]; C99 special cases
+//!   fn exp(x), ln(x), pow(x,y)                 deterministic; C99 special cases; see accuracy notes on each
+//!   struct Roots (fixed capacity, ascending, no duplicates): EMPTY, as_slice, len, is_empty
+//!   fn solve_quadratic(a,b,c), solve_cubic(a,b,c,d), solve_quartic(a,b,c,d,e) -> Roots   real roots, a x^n + ...
+//!   fn solve_poly(coeffs)->Option<Roots>, solve_poly_in(coeffs, lo, hi)->Option<Roots>   ascending-power coefficients, degree <= 8
 //! DEPENDS ON: none (core only)
-//! STATUS / KNOWN LIMITS: Tasks 1-2 done. `Vec2::cross` is a plain f64 formula, NOT a robust
+//! STATUS / KNOWN LIMITS: Tasks 1-3 done. `Vec2::cross` is a plain f64 formula, NOT a robust
 //!   predicate: use `orient2d`/`orientation` for decisions. `orient2d` sign is exact for finite
 //!   input whose non-zero coordinates are >= ~2^-400 of the largest |coordinate| (rescales by
-//!   powers of two against overflow); the magnitude it returns is approximate. No angle-based
-//!   rotation yet (needs own sin/cos/atan2, Task 3): only `rotation_cos_sin`. No decomposition
-//!   of an Affine into rotation/scale/skew (needs atan2, Task 3). `Affine::inverse` gives `None`
+//!   powers of two against overflow); the magnitude it returns is approximate. No decomposition
+//!   of an Affine into rotation/scale/skew yet (atan2 now exists). `Affine::inverse` gives `None`
 //!   when the determinant under/overflows (e.g. uniform scale beyond about 1e+-150).
 //!   Rect with infinite sides is allowed but width/height/area may be NaN or inf.
+//!   Task 3: sin/cos/atan/exp/ln are accurate to ~1-2 ulp, pow to ~1e-15 (integer |y|<=16) or
+//!   ~1e-16*(1+|y ln x|) otherwise, and are bit-identical on every device (only + - * / sqrt floor
+//!   and bit ops). sin/cos return NaN for |x| > 1e8 rad (no Payne-Hanek reduction). `pow` is fuzzy
+//!   by a few ulps of `y ln|x|` at the overflow edge (e.g. pow(2,1024) may be finite). Root solvers:
+//!   degree <= 8, real roots only, doubles (extrema within rounding noise of zero) reported once,
+//!   roots within ~1e-8 relative of a multiple root may merge, roots that overflow f64 are dropped.
+//!   Closed form only for degree <= 2; higher degrees use derivative bracketing + bit bisection.
+//!   File is over 3000 lines (about 3300): the owner decides on splitting.
 //! CHANGELOG:
+//!   Task 3: added deterministic sin/cos/sin_cos/atan/atan2/exp/ln/pow, Roots, solve_quadratic/
+//!     cubic/quartic, solve_poly(_in), Affine::rotation(_about). Golden bits were produced by a
+//!     Python port; `cargo test` passed (69 tests) when the files were assembled.
 //!   Task 2: added Orientation, orient2d (exact adaptive predicate), orientation,
 //!     diff_of_products, Affine (compose, inverse, determinant sign, rect transform).
 //!   Task 1: created Vec2, Rect, tolerances, float helpers, tests.
@@ -855,7 +873,7 @@ impl Affine {
     /// Rotation about the origin given `cos` and `sin` of the angle
     /// (counter-clockwise, y up). The pair is normalized to unit length, so it
     /// may be approximate. `None` if it is zero-length or not finite. No trig
-    /// is used here; own deterministic sin/cos arrive in Task 3.
+    /// is used here; see `rotation` for an angle in radians.
     pub fn rotation_cos_sin(cos: f64, sin: f64) -> Option<Affine> {
         let len = hypot(cos, sin);
         if !len.is_finite() || len <= 0.0 {
@@ -878,6 +896,20 @@ impl Affine {
         } else {
             None
         }
+    }
+
+    /// Rotation about the origin by `angle` radians (counter-clockwise, y up), using
+    /// the deterministic `sin_cos`. `None` if `angle` is NaN, infinite or
+    /// `|angle| > TRIG_MAX_ARG`.
+    pub fn rotation(angle: f64) -> Option<Affine> {
+        let (s, c) = sin_cos(angle);
+        Affine::rotation_cos_sin(c, s)
+    }
+
+    /// Rotation by `angle` radians about `center` (points); see `rotation`.
+    pub fn rotation_about(angle: f64, center: Vec2) -> Option<Affine> {
+        let (s, c) = sin_cos(angle);
+        Affine::rotation_about_cos_sin(c, s, center)
     }
 
     /// Transform a point (translation applies). Units: points.
@@ -1065,6 +1097,841 @@ impl Mul<Vec2> for Affine {
     fn mul(self, p: Vec2) -> Vec2 {
         self.apply(p)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: deterministic elementary functions (no libm)
+//
+// Everything below uses only IEEE `+ - * /`, `sqrt`, `floor` and bit
+// manipulation, which are exactly rounded or exact on native and WASM, so
+// results are bit-identical on every device (unlike `f64::sin` and friends,
+// which call the platform libm). Accuracy is about 1-2 ulp unless noted.
+// ---------------------------------------------------------------------------
+
+/// pi (radians).
+pub const PI: f64 = core::f64::consts::PI;
+/// pi / 2 (radians).
+pub const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
+/// 2 * pi (radians).
+pub const TAU: f64 = core::f64::consts::TAU;
+/// `sin`, `cos` and `sin_cos` return NaN when `|x|` is larger than this (radians).
+/// Angles that large carry no meaning for artwork and would need a slow exact reduction.
+pub const TRIG_MAX_ARG: f64 = 1e8;
+
+/// pi - PI (the part of pi that `PI` cannot hold).
+const PI_LO: f64 = 1.2246467991473532e-16;
+/// pi/2 - FRAC_PI_2.
+const FRAC_PI_2_LO: f64 = 6.123233995736766e-17;
+const FRAC_PI_4: f64 = core::f64::consts::FRAC_PI_4;
+/// 2 / pi.
+const FRAC_2_PI: f64 = 0.6366197723675814;
+/// Below this |angle| (2^-27) `sin x == x` and `cos x == 1` to full precision.
+const TINY_ANGLE: f64 = 7.450580596923828e-9;
+/// pi/2 as a sum of five 24-bit pieces plus a tail, so `n * piece` is exact for
+/// `n < 2^29` (Cody-Waite reduction).
+const PIO2_PARTS: [f64; 6] = [
+    1.570796251296997,
+    7.549789415861596e-08,
+    5.390302529957765e-15,
+    3.282003415807913e-22,
+    1.270655753080676e-29,
+    1.2293331171481208e-36,
+];
+/// sin r = r + r*z*P(z), z = r^2, for |r| <= ~0.8 (Taylor, terms to r^21).
+const SIN_C: [f64; 10] = [
+    -0.16666666666666666,
+    0.008333333333333333,
+    -0.0001984126984126984,
+    2.7557319223985893e-06,
+    -2.505210838544172e-08,
+    1.6059043836821613e-10,
+    -7.647163731819816e-13,
+    2.8114572543455206e-15,
+    -8.22063524662433e-18,
+    1.9572941063391263e-20,
+];
+/// cos r = 1 + z*P(z) (Taylor, terms to r^22).
+const COS_C: [f64; 11] = [
+    -0.5,
+    0.041666666666666664,
+    -0.001388888888888889,
+    2.48015873015873e-05,
+    -2.755731922398589e-07,
+    2.08767569878681e-09,
+    -1.1470745597729725e-11,
+    4.779477332387385e-14,
+    -1.5619206968586225e-16,
+    4.110317623312165e-19,
+    -8.896791392450574e-22,
+];
+/// atan t = t * sum (-1)^k t^(2k) / (2k+1), for |t| <= tan(pi/16).
+const ATAN_C: [f64; 14] = [
+    1.0,
+    -0.3333333333333333,
+    0.2,
+    -0.14285714285714285,
+    0.1111111111111111,
+    -0.09090909090909091,
+    0.07692307692307693,
+    -0.06666666666666667,
+    0.058823529411764705,
+    -0.05263157894736842,
+    0.047619047619047616,
+    -0.043478260869565216,
+    0.04,
+    -0.037037037037037035,
+];
+/// ln m = 2 s * sum s^(2k) / (2k+1), s = (m-1)/(m+1), m in [1/sqrt2, sqrt2].
+const LN_C: [f64; 14] = [
+    1.0,
+    0.3333333333333333,
+    0.2,
+    0.14285714285714285,
+    0.1111111111111111,
+    0.09090909090909091,
+    0.07692307692307693,
+    0.06666666666666667,
+    0.058823529411764705,
+    0.05263157894736842,
+    0.047619047619047616,
+    0.043478260869565216,
+    0.04,
+    0.037037037037037035,
+];
+/// exp r = sum r^k / k!, |r| <= ~0.35.
+const EXP_C: [f64; 17] = [
+    1.0,
+    1.0,
+    0.5,
+    0.16666666666666666,
+    0.041666666666666664,
+    0.008333333333333333,
+    0.001388888888888889,
+    0.0001984126984126984,
+    2.48015873015873e-05,
+    2.7557319223985893e-06,
+    2.755731922398589e-07,
+    2.505210838544172e-08,
+    2.08767569878681e-09,
+    1.6059043836821613e-10,
+    1.1470745597729725e-11,
+    7.647163731819816e-13,
+    4.779477332387385e-14,
+];
+/// ln 2 truncated to 40 bits (so `k * LN2_HI` is exact for |k| < 2^13) and the remainder.
+const LN2_HI: f64 = 0.6931471805592082;
+const LN2_LO: f64 = 7.371002565167799e-13;
+const INV_LN2: f64 = 1.4426950408889634;
+/// `exp` overflows above / underflows to 0 below these.
+const EXP_MAX: f64 = 709.782712893384;
+const EXP_MIN: f64 = -745.1332191019412;
+
+/// `v * 2^k` without overflowing the intermediate power of two. Any `k` is
+/// accepted (clamped to +-2200, far beyond the f64 range).
+fn scale_pow2(v: f64, k: i32) -> f64 {
+    let mut k = k.max(-2200).min(2200);
+    let mut v = v;
+    while k > 1023 {
+        v *= pow2(1023);
+        k -= 1023;
+    }
+    while k < -1022 {
+        v *= pow2(-1022);
+        k += 1022;
+    }
+    v * pow2(k)
+}
+
+/// `floor(log2(m))` for finite `m > 0` (subnormals included).
+fn exponent_of(m: f64) -> i32 {
+    if m < f64::MIN_POSITIVE {
+        (((m * pow2(54)).to_bits() >> 52) & 0x7ff) as i32 - 1023 - 54
+    } else {
+        ((m.to_bits() >> 52) & 0x7ff) as i32 - 1023
+    }
+}
+
+/// Reduce `x` (finite, `|x| <= TRIG_MAX_ARG`) to `r` with `x = r + q*pi/2 (+ 2pi*k)`,
+/// `|r| <= ~pi/4 + 1e-7`, and the quadrant `q` in 0..=3.
+fn reduce_pio2(x: f64) -> (f64, usize) {
+    if x.abs() <= FRAC_PI_4 {
+        return (x, 0);
+    }
+    let nf = (x * FRAC_2_PI + 0.5).floor();
+    let mut r = x;
+    for &p in PIO2_PARTS.iter() {
+        r -= nf * p;
+    }
+    (r, (nf as i64).rem_euclid(4) as usize)
+}
+
+fn kernel_sin(r: f64) -> f64 {
+    if r.abs() < TINY_ANGLE {
+        return r;
+    }
+    let z = r * r;
+    let mut p = 0.0;
+    for &c in SIN_C.iter().rev() {
+        p = p * z + c;
+    }
+    r + r * z * p
+}
+
+fn kernel_cos(r: f64) -> f64 {
+    if r.abs() < TINY_ANGLE {
+        return 1.0;
+    }
+    let z = r * r;
+    let mut p = 0.0;
+    for &c in COS_C.iter().rev() {
+        p = p * z + c;
+    }
+    1.0 + z * p
+}
+
+/// Sine of `x` radians. Deterministic (no libm), accurate to about 1 ulp.
+/// NaN if `x` is NaN, infinite or `|x| > TRIG_MAX_ARG`. `sin(-0.0) = -0.0`.
+pub fn sin(x: f64) -> f64 {
+    if !x.is_finite() || x.abs() > TRIG_MAX_ARG {
+        return f64::NAN;
+    }
+    let (r, q) = reduce_pio2(x);
+    match q {
+        0 => kernel_sin(r),
+        1 => kernel_cos(r),
+        2 => -kernel_sin(r),
+        _ => -kernel_cos(r),
+    }
+}
+
+/// Cosine of `x` radians; same accuracy and domain as `sin`.
+pub fn cos(x: f64) -> f64 {
+    if !x.is_finite() || x.abs() > TRIG_MAX_ARG {
+        return f64::NAN;
+    }
+    let (r, q) = reduce_pio2(x);
+    match q {
+        0 => kernel_cos(r),
+        1 => -kernel_sin(r),
+        2 => -kernel_cos(r),
+        _ => kernel_sin(r),
+    }
+}
+
+/// `(sin x, cos x)` with one argument reduction; same results as `sin` and `cos`.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    if !x.is_finite() || x.abs() > TRIG_MAX_ARG {
+        return (f64::NAN, f64::NAN);
+    }
+    let (r, q) = reduce_pio2(x);
+    let (s, c) = (kernel_sin(r), kernel_cos(r));
+    match q {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// atan of `a` for `0 <= a <= 1`: two half-angle steps, then a short series.
+fn atan_unit(a: f64) -> f64 {
+    let t = a / (1.0 + (1.0 + a * a).sqrt());
+    let t = t / (1.0 + (1.0 + t * t).sqrt());
+    let z = t * t;
+    let mut p = 0.0;
+    for &c in ATAN_C.iter().rev() {
+        p = p * z + c;
+    }
+    4.0 * (t * p)
+}
+
+/// Arc tangent in radians, range `[-pi/2, pi/2]`. NaN gives NaN; `atan(+-inf) = +-pi/2`.
+/// Deterministic, accurate to a few ulp.
+pub fn atan(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = x.abs();
+    let r = if a > 1.0 {
+        if a.is_infinite() {
+            FRAC_PI_2
+        } else {
+            (FRAC_PI_2 - atan_unit(1.0 / a)) + FRAC_PI_2_LO
+        }
+    } else {
+        atan_unit(a)
+    };
+    r.copysign(x)
+}
+
+/// Angle in radians of the point `(x, y)` from the positive x axis (y up),
+/// range `[-pi, pi]`, counter-clockwise positive. C99 special cases:
+/// `atan2(+-0, +x) = +-0`, `atan2(+-0, -x) = +-pi`, `atan2(y, +-0) = +-pi/2`,
+/// infinities give multiples of pi/4, any NaN gives NaN. Deterministic.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if y == 0.0 {
+        return if x.is_sign_positive() { y } else { PI.copysign(y) };
+    }
+    if x == 0.0 {
+        return FRAC_PI_2.copysign(y);
+    }
+    let ax = x.abs();
+    let ay = y.abs();
+    if ax.is_infinite() {
+        if ay.is_infinite() {
+            let r = if x > 0.0 { 0.25 * PI } else { 0.75 * PI };
+            return r.copysign(y);
+        }
+        return (if x > 0.0 { 0.0f64 } else { PI }).copysign(y);
+    }
+    if ay.is_infinite() {
+        return FRAC_PI_2.copysign(y);
+    }
+    let mut t = if ay <= ax {
+        atan_unit(ay / ax)
+    } else {
+        (FRAC_PI_2 - atan_unit(ax / ay)) + FRAC_PI_2_LO
+    };
+    if x < 0.0 {
+        t = (PI - t) + PI_LO;
+    }
+    t.copysign(y)
+}
+
+/// `e^x`. Deterministic, relative error about 1e-16. `+inf` above ~709.78,
+/// 0 below ~-745.13 (gradual underflow in between), NaN gives NaN.
+pub fn exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > EXP_MAX {
+        return f64::INFINITY;
+    }
+    if x < EXP_MIN {
+        return 0.0;
+    }
+    let k = (x * INV_LN2 + 0.5).floor();
+    let r = (x - k * LN2_HI) - k * LN2_LO;
+    let mut p = 0.0;
+    for &c in EXP_C.iter().rev() {
+        p = p * r + c;
+    }
+    scale_pow2(p, k as i32)
+}
+
+/// Natural logarithm. Deterministic, relative error about 1e-15 (accurate near 1).
+/// `ln(0) = -inf` (either zero), `ln(x < 0) = NaN`, `ln(+inf) = +inf`, NaN gives NaN.
+pub fn ln(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return x;
+    }
+    let mut x = x;
+    let mut e: i32 = 0;
+    if x < f64::MIN_POSITIVE {
+        x *= pow2(54);
+        e = -54;
+    }
+    let b = x.to_bits();
+    let mut ex = ((b >> 52) & 0x7ff) as i32 - 1023;
+    let mut m = f64::from_bits((b & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    if m > core::f64::consts::SQRT_2 {
+        m *= 0.5;
+        ex += 1;
+    }
+    let ef = (e + ex) as f64;
+    let s = (m - 1.0) / (m + 1.0);
+    let z = s * s;
+    let mut p = 0.0;
+    for &c in LN_C.iter().rev() {
+        p = p * z + c;
+    }
+    ef * LN2_HI + (ef * LN2_LO + 2.0 * s * p)
+}
+
+/// `x^n` by repeated squaring for a small `n`.
+fn powi_small(x: f64, n: u32) -> f64 {
+    let mut r = 1.0;
+    let mut b = x;
+    let mut n = n;
+    while n > 0 {
+        if n & 1 == 1 {
+            r *= b;
+        }
+        n >>= 1;
+        if n > 0 {
+            b *= b;
+        }
+    }
+    r
+}
+
+/// `x^y`, deterministic (no libm). C99 special cases: `pow(x, 0) = 1` and
+/// `pow(1, y) = 1` even for NaN; a negative `x` with a non-integer `y` is NaN;
+/// `pow(+-0, y<0) = +inf` (`-inf` for odd integer `y` and `-0`); infinities follow C99.
+/// Accuracy: integer `|y| <= 16` about 1e-15 relative; otherwise about
+/// `1e-16 * (1 + |y * ln|x||)` relative (so up to ~1e-13 near overflow).
+/// The overflow edge is fuzzy by a few ulps of `y * ln|x|`.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 {
+        return 1.0;
+    }
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    let y_int = y.is_finite() && y == y.floor();
+    let y_odd = y_int && y.abs() < 9007199254740992.0 && ((y as i64) & 1) == 1;
+    if y.is_infinite() {
+        let ax = x.abs();
+        if ax == 1.0 {
+            return 1.0;
+        }
+        return if (ax > 1.0) == (y > 0.0) { f64::INFINITY } else { 0.0 };
+    }
+    if x == 0.0 {
+        let neg_odd = x.is_sign_negative() && y_odd;
+        return if y > 0.0 {
+            if neg_odd { -0.0 } else { 0.0 }
+        } else if neg_odd {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if x.is_infinite() {
+        return if x > 0.0 {
+            if y > 0.0 { f64::INFINITY } else { 0.0 }
+        } else if y > 0.0 {
+            if y_odd { f64::NEG_INFINITY } else { f64::INFINITY }
+        } else if y_odd {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if x < 0.0 && !y_int {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    let r = if y_int && y.abs() <= 16.0 {
+        let n = y.abs() as u32;
+        let r = powi_small(ax, n);
+        if y > 0.0 {
+            r
+        } else if r != 0.0 && r.is_finite() {
+            1.0 / r
+        } else {
+            let inv = 1.0 / ax;
+            if inv.is_finite() { powi_small(inv, n) } else { 0.0 }
+        }
+    } else {
+        exp(y * ln(ax))
+    };
+    if x < 0.0 && y_odd {
+        -r
+    } else {
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: real roots of polynomials
+//
+// Method: the real roots of a polynomial lie between consecutive roots of its
+// derivative, where it is monotonic. So the derivative's roots (found
+// recursively, closed form for degree <= 2) split the interval into monotonic
+// pieces, and each sign change is bracketed and bisected on the bit patterns of
+// the doubles (at most ~64 steps, any exponent range). No allocation, no
+// iteration limits that can fail, deterministic.
+// ---------------------------------------------------------------------------
+
+/// Highest polynomial degree the solvers accept.
+pub const MAX_POLY_DEGREE: usize = 8;
+
+/// A small fixed-capacity list of real roots, sorted ascending, without
+/// duplicates. Capacity `MAX_POLY_DEGREE`, so it never allocates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roots {
+    r: [f64; MAX_POLY_DEGREE],
+    n: usize,
+}
+
+impl Roots {
+    /// No roots.
+    pub const EMPTY: Roots = Roots { r: [0.0; MAX_POLY_DEGREE], n: 0 };
+
+    /// The roots, ascending.
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        &self.r[..self.n]
+    }
+
+    /// Number of roots.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// True if there are no roots.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    fn push(&mut self, v: f64) {
+        if self.n < MAX_POLY_DEGREE {
+            self.r[self.n] = v;
+            self.n += 1;
+        }
+    }
+}
+
+fn sgn(v: f64) -> i32 {
+    if v > 0.0 {
+        1
+    } else if v < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Horner evaluation of `c[0] + c[1] x + ...`.
+fn horner(c: &[f64], x: f64) -> f64 {
+    let mut r = 0.0;
+    for &a in c.iter().rev() {
+        r = r * x + a;
+    }
+    r
+}
+
+/// Horner value and `sum |c_k| |x|^k` (the rounding-error scale).
+fn horner_bound(c: &[f64], x: f64) -> (f64, f64) {
+    let ax = x.abs();
+    let mut r = 0.0;
+    let mut s = 0.0;
+    for &a in c.iter().rev() {
+        r = r * x + a;
+        s = s * ax + a.abs();
+    }
+    (r, s)
+}
+
+/// Bisect `f(sg * t)` over `t` in `[lo, hi]` (`0 <= lo < hi`, both `+0.0` or
+/// positive) on the bit patterns; `lo_neg` is whether `f` is negative at `lo`
+/// (and the opposite sign at `hi`).
+fn bisect_pos(c: &[f64], sg: f64, lo: f64, hi: f64, lo_neg: bool) -> f64 {
+    let mut ilo = lo.to_bits();
+    let mut ihi = hi.to_bits();
+    while ihi.saturating_sub(ilo) > 1 {
+        let im = ilo + (ihi - ilo) / 2;
+        let t = f64::from_bits(im);
+        let ft = horner(c, sg * t);
+        if ft == 0.0 {
+            return sg * t;
+        }
+        if (ft < 0.0) == lo_neg {
+            ilo = im;
+        } else {
+            ihi = im;
+        }
+    }
+    let a = f64::from_bits(ilo);
+    let b = f64::from_bits(ihi);
+    let fa = horner(c, sg * a).abs();
+    let fb = horner(c, sg * b).abs();
+    sg * (if fa <= fb { a } else { b })
+}
+
+/// Root of `c` in `(a, b)` where `fa = f(a)` is non-zero and `f(b)` is non-zero
+/// with the opposite sign.
+fn bisect_root(c: &[f64], a: f64, fa: f64, b: f64) -> f64 {
+    if a < 0.0 && b > 0.0 {
+        let f0 = c[0];
+        if f0 == 0.0 {
+            return 0.0;
+        }
+        if (f0 < 0.0) == (fa < 0.0) {
+            return bisect_root(c, 0.0, f0, b);
+        }
+        return bisect_root(c, a, fa, 0.0);
+    }
+    if b <= 0.0 {
+        return bisect_pos(c, -1.0, b.abs(), a.abs(), fa > 0.0);
+    }
+    bisect_pos(c, 1.0, a.abs(), b, fa < 0.0)
+}
+
+/// Real roots of `a x^2 + b x + c` (all coefficients finite, `a != 0`), ascending.
+/// A discriminant within rounding noise of zero gives one (double) root.
+fn quad_roots(a: f64, b: f64, c: f64) -> Roots {
+    let mut out = Roots::EMPTY;
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) || a == 0.0 {
+        return out;
+    }
+    let m = max_f64(a.abs(), max_f64(b.abs(), c.abs()));
+    let e = exponent_of(m);
+    let a = scale_pow2(a, -e);
+    let b = scale_pow2(b, -e);
+    let c = scale_pow2(c, -e);
+    let sa = a.abs().sqrt();
+    let sc = c.abs().sqrt();
+    let s = max_f64(b.abs(), 2.0 * sa * sc);
+    if s == 0.0 {
+        out.push(0.0); // b == 0 and c == 0: x^2 = 0
+        return out;
+    }
+    let d = if s >= 1e-140 {
+        let disc = diff_of_products(b, b, 4.0 * a, c);
+        let tol = 4.0 * f64::EPSILON * (b * b + (4.0 * a * c).abs());
+        if disc < -tol {
+            return out;
+        }
+        if disc <= tol {
+            out.push(-b / (2.0 * a) + 0.0);
+            return out;
+        }
+        disc.sqrt()
+    } else {
+        // b*b or 4ac would underflow: decide and take the square root in units of `s`.
+        let u = (sa * sc) / s;
+        let bs = b / s;
+        let w = 4.0 * u * u;
+        let disc = if (a < 0.0) != (c < 0.0) { bs * bs + w } else { bs * bs - w };
+        let tol = 4.0 * f64::EPSILON * (bs * bs + w);
+        if disc < -tol {
+            return out;
+        }
+        if disc <= tol {
+            out.push(-b / (2.0 * a) + 0.0);
+            return out;
+        }
+        s * disc.sqrt()
+    };
+    let q = -0.5 * (b + d.copysign(b));
+    let r1 = q / a;
+    let r2 = c / q;
+    let (lo, hi) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+    if lo.is_finite() {
+        out.push(lo + 0.0);
+    }
+    if hi.is_finite() {
+        out.push(hi + 0.0);
+    }
+    out
+}
+
+/// Real roots of `c` (ascending powers, finite) inside `[lo, hi]`, sorted.
+fn roots_in(c: &[f64], lo: f64, hi: f64) -> Roots {
+    let mut out = Roots::EMPTY;
+    if !(lo <= hi) {
+        return out;
+    }
+    let mut n = c.len();
+    while n > 0 && c[n - 1] == 0.0 {
+        n -= 1;
+    }
+    if n <= 1 || n > MAX_POLY_DEGREE + 1 {
+        return out;
+    }
+    let c = &c[..n];
+    let deg = n - 1;
+    if deg == 1 {
+        let r = -c[0] / c[1];
+        if r >= lo && r <= hi {
+            out.push(r + 0.0);
+        }
+        return out;
+    }
+    if deg == 2 {
+        let q = quad_roots(c[2], c[1], c[0]);
+        for &r in q.as_slice() {
+            if r >= lo && r <= hi {
+                out.push(r);
+            }
+        }
+        return out;
+    }
+    // Critical points split [lo, hi] into monotonic pieces.
+    let mut d = [0.0f64; MAX_POLY_DEGREE];
+    for i in 0..deg {
+        d[i] = c[i + 1] * ((i + 1) as f64);
+    }
+    let crit = roots_in(&d[..deg], lo, hi);
+    let mut pts = [0.0f64; MAX_POLY_DEGREE + 2];
+    let mut m = 0usize;
+    pts[m] = lo;
+    m += 1;
+    for &x in crit.as_slice() {
+        if x > lo && x < hi {
+            pts[m] = x;
+            m += 1;
+        }
+    }
+    if hi > lo {
+        pts[m] = hi;
+        m += 1;
+    }
+    let mut fv = [0.0f64; MAX_POLY_DEGREE + 2];
+    let mut ev = [0.0f64; MAX_POLY_DEGREE + 2];
+    for i in 0..m {
+        let (v, s) = horner_bound(c, pts[i]);
+        if v.is_nan() {
+            return out;
+        }
+        fv[i] = v;
+        ev[i] = 8.0 * f64::EPSILON * s;
+    }
+    let mut found = [0.0f64; 2 * MAX_POLY_DEGREE + 4];
+    let mut nf = 0usize;
+    for i in 0..m {
+        let s = sgn(fv[i]);
+        if s == 0 {
+            found[nf] = pts[i] + 0.0;
+            nf += 1;
+        } else if i > 0 && i + 1 < m && fv[i].is_finite() && fv[i].abs() <= ev[i] {
+            // A local extremum that touches zero within rounding noise: a double root.
+            if sgn(fv[i - 1]) * s >= 0 && sgn(fv[i + 1]) * s >= 0 {
+                found[nf] = pts[i] + 0.0;
+                nf += 1;
+            }
+        }
+    }
+    for i in 0..m.saturating_sub(1) {
+        let s0 = sgn(fv[i]);
+        let s1 = sgn(fv[i + 1]);
+        if s0 != 0 && s1 != 0 && s0 != s1 {
+            found[nf] = bisect_root(c, pts[i], fv[i], pts[i + 1]) + 0.0;
+            nf += 1;
+        }
+    }
+    // Sort (insertion) and drop duplicates.
+    for i in 1..nf {
+        let v = found[i];
+        let mut j = i;
+        while j > 0 && found[j - 1] > v {
+            found[j] = found[j - 1];
+            j -= 1;
+        }
+        found[j] = v;
+    }
+    let mut last = f64::NAN;
+    for i in 0..nf {
+        let r = found[i];
+        if !last.is_nan() && (r - last).abs() <= 1e-14 * max_f64(1.0, r.abs()) {
+            continue;
+        }
+        out.push(r);
+        last = r;
+    }
+    out
+}
+
+/// Real roots of the polynomial `coeffs[0] + coeffs[1] x + coeffs[2] x^2 + ...`
+/// (ascending powers, unitless) that lie in `[lo, hi]`; infinite bounds are allowed.
+/// Returns the roots ascending, without duplicates, as a `Roots`.
+///
+/// `None` if a coefficient or bound is NaN or infinite (bounds may be infinite),
+/// or the degree (after dropping exactly-zero leading coefficients) exceeds
+/// `MAX_POLY_DEGREE`. The zero polynomial and non-zero constants have no roots
+/// (`Some` empty). Tolerance: roots are located to the last bit or two of the
+/// computed polynomial; a double root (a local extremum within rounding noise of
+/// zero) is reported once, and roots closer than about 1e-8 (relative) of a
+/// multiple root may merge. Roots outside `[lo, hi]` are not reported, so a
+/// root a rounding error beyond a bound is missed. Fill rule: not applicable.
+pub fn solve_poly_in(coeffs: &[f64], lo: f64, hi: f64) -> Option<Roots> {
+    if lo.is_nan() || hi.is_nan() {
+        return None;
+    }
+    let mut n = coeffs.len();
+    if coeffs.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    while n > 0 && coeffs[n - 1] == 0.0 {
+        n -= 1;
+    }
+    if n == 0 {
+        return Some(Roots::EMPTY);
+    }
+    if n > MAX_POLY_DEGREE + 1 {
+        return None;
+    }
+    // Roots do not depend on the overall scale: scale the largest coefficient into [1, 2).
+    let mut m = 0.0f64;
+    for &v in &coeffs[..n] {
+        m = max_f64(m, v.abs());
+    }
+    let e = exponent_of(m);
+    let mut c = [0.0f64; MAX_POLY_DEGREE + 1];
+    for i in 0..n {
+        c[i] = scale_pow2(coeffs[i], -e);
+    }
+    while n > 0 && c[n - 1] == 0.0 {
+        n -= 1; // a tiny leading coefficient may have underflowed
+    }
+    if n <= 1 {
+        return Some(Roots::EMPTY);
+    }
+    // Cauchy bound: every root has |r| < 1 + max |c_i / c_n|.
+    let mut bound = 0.0f64;
+    for i in 0..n - 1 {
+        bound = max_f64(bound, (c[i] / c[n - 1]).abs());
+    }
+    let mut bound = 1.0 + bound;
+    if !bound.is_finite() {
+        bound = f64::MAX;
+    }
+    let lo = max_f64(lo, -bound);
+    let hi = min_f64(hi, bound);
+    Some(roots_in(&c[..n], lo, hi))
+}
+
+/// All real roots of the polynomial `coeffs[0] + coeffs[1] x + ...` (ascending
+/// powers); see `solve_poly_in` for tolerance and the `None` cases.
+pub fn solve_poly(coeffs: &[f64]) -> Option<Roots> {
+    solve_poly_in(coeffs, f64::NEG_INFINITY, f64::INFINITY)
+}
+
+/// Real roots of `a x^2 + b x + c = 0`, ascending, distinct. `a == 0` falls back to
+/// the linear equation; all-zero or non-finite coefficients give no roots. Uses the
+/// cancellation-free formula and an exact-product discriminant; a discriminant
+/// within rounding noise of zero gives one double root. Roots that overflow `f64`
+/// are dropped. Unitless.
+pub fn solve_quadratic(a: f64, b: f64, c: f64) -> Roots {
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+        return Roots::EMPTY;
+    }
+    if a == 0.0 {
+        let mut out = Roots::EMPTY;
+        if b != 0.0 {
+            let r = -c / b;
+            if r.is_finite() {
+                out.push(r + 0.0);
+            }
+        }
+        return out;
+    }
+    quad_roots(a, b, c)
+}
+
+/// Real roots of `a x^3 + b x^2 + c x + d = 0`, ascending, distinct (see `solve_poly`
+/// for the method and tolerance; a leading zero lowers the degree).
+pub fn solve_cubic(a: f64, b: f64, c: f64, d: f64) -> Roots {
+    solve_poly(&[d, c, b, a]).unwrap_or(Roots::EMPTY)
+}
+
+/// Real roots of `a x^4 + b x^3 + c x^2 + d x + e = 0`, ascending, distinct (see
+/// `solve_poly`).
+pub fn solve_quartic(a: f64, b: f64, c: f64, d: f64, e: f64) -> Roots {
+    solve_poly(&[e, d, c, b, a]).unwrap_or(Roots::EMPTY)
 }
 
 #[cfg(test)]
@@ -1992,5 +2859,449 @@ mod tests {
             }
         }
         assert!(nonzero > 100);
+    }
+
+    // ----- Task 3: deterministic elementary functions and polynomial roots -----
+
+    fn rel_err(a: f64, b: f64) -> f64 {
+        (a - b).abs() / b.abs().max(1e-300)
+    }
+
+    /// Product of `(x - r_i)` as ascending-power coefficients.
+    fn poly_from_roots(roots: &[f64]) -> Vec<f64> {
+        let mut c = vec![1.0f64];
+        for &r in roots {
+            let mut nc = vec![0.0f64; c.len() + 1];
+            for (i, &a) in c.iter().enumerate() {
+                nc[i + 1] += a;
+                nc[i] -= r * a;
+            }
+            c = nc;
+        }
+        c
+    }
+
+    fn assert_roots(got: &Roots, want: &[f64], tol: f64) {
+        assert_eq!(got.len(), want.len(), "got {:?}, want {:?}", got.as_slice(), want);
+        for (g, w) in got.as_slice().iter().zip(want.iter()) {
+            assert!((g - w).abs() <= tol * (1.0 + w.abs()), "got {:?}, want {:?}", got.as_slice(), want);
+        }
+    }
+
+    #[test]
+    fn trig_special_and_exact_values() {
+        assert_eq!(sin(0.0), 0.0);
+        assert!(sin(-0.0).is_sign_negative());
+        assert_eq!(cos(0.0), 1.0);
+        assert_eq!(cos(-0.0), 1.0);
+        assert_eq!(sin_cos(0.0), (0.0, 1.0));
+        assert!((sin(FRAC_PI_2) - 1.0).abs() < 1e-16);
+        assert!(cos(FRAC_PI_2).abs() < 1e-16);
+        assert!(sin(PI).abs() < 2e-16);
+        assert!((cos(PI) + 1.0).abs() < 1e-16);
+        assert!(sin(TAU).abs() < 3e-16);
+        assert!((cos(TAU) - 1.0).abs() < 1e-16);
+        assert!((sin(PI / 6.0) - 0.5).abs() < 1e-15);
+        assert!((cos(PI / 3.0) - 0.5).abs() < 1e-15);
+        assert!((sin(PI / 4.0) - 0.5f64.sqrt()).abs() < 1e-15);
+        // tiny angles are returned as is
+        assert_eq!(sin(1e-30), 1e-30);
+        assert_eq!(cos(1e-30), 1.0);
+        assert_eq!(sin(5e-324), 5e-324);
+    }
+
+    #[test]
+    fn trig_invalid_input_gives_nan() {
+        for &x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2e8, -2e8, 1e300].iter() {
+            assert!(sin(x).is_nan());
+            assert!(cos(x).is_nan());
+            let (s, c) = sin_cos(x);
+            assert!(s.is_nan() && c.is_nan());
+        }
+        assert!(sin(TRIG_MAX_ARG).is_finite());
+        assert!(cos(-TRIG_MAX_ARG).is_finite());
+    }
+
+    #[test]
+    fn trig_matches_std_within_tolerance() {
+        let mut g = Lcg(4711);
+        for _ in 0..4000 {
+            let mag = 10f64.powi(ri(&mut g, -3, 8) as i32);
+            let x = g.range(-1.0, 1.0) * mag;
+            assert!((sin(x) - x.sin()).abs() < 1e-15, "sin({})", x);
+            assert!((cos(x) - x.cos()).abs() < 1e-15, "cos({})", x);
+            assert_eq!(sin_cos(x), (sin(x), cos(x)));
+        }
+    }
+
+    #[test]
+    fn trig_identities() {
+        let mut g = Lcg(99);
+        for _ in 0..2000 {
+            let x = g.range(-1000.0, 1000.0);
+            let y = g.range(-10.0, 10.0);
+            let (s, c) = sin_cos(x);
+            assert!((s * s + c * c - 1.0).abs() < 1e-15);
+            assert!((sin(-x) + s).abs() < 1e-15);
+            assert!((cos(-x) - c).abs() < 1e-15);
+            // angle addition
+            let lhs = sin(x + y);
+            let rhs = s * cos(y) + c * sin(y);
+            assert!((lhs - rhs).abs() < 3e-13);
+            // periodicity (TAU is rounded, hence the looser bound)
+            assert!((sin(x + TAU) - s).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn atan_cases() {
+        assert_eq!(atan(0.0), 0.0);
+        assert!(atan(-0.0).is_sign_negative());
+        assert!(atan(f64::NAN).is_nan());
+        assert_eq!(atan(f64::INFINITY), FRAC_PI_2);
+        assert_eq!(atan(f64::NEG_INFINITY), -FRAC_PI_2);
+        assert!((atan(1.0) - PI / 4.0).abs() < 1e-15);
+        assert!((atan(-1.0) + PI / 4.0).abs() < 1e-15);
+        let mut g = Lcg(31);
+        for _ in 0..3000 {
+            let x = g.range(-1.0, 1.0) * 10f64.powi(ri(&mut g, -12, 12) as i32);
+            assert!((atan(x) - x.atan()).abs() < 1e-15, "atan({})", x);
+            assert_eq!(atan(-x), -atan(x));
+        }
+    }
+
+    #[test]
+    fn atan2_quadrants_and_special_cases() {
+        assert_eq!(atan2(0.0, 1.0), 0.0);
+        assert!(atan2(-0.0, 1.0).is_sign_negative());
+        assert_eq!(atan2(0.0, -1.0), PI);
+        assert_eq!(atan2(-0.0, -1.0), -PI);
+        assert_eq!(atan2(0.0, 0.0), 0.0);
+        assert_eq!(atan2(0.0, -0.0), PI);
+        assert_eq!(atan2(-0.0, -0.0), -PI);
+        assert_eq!(atan2(1.0, 0.0), FRAC_PI_2);
+        assert_eq!(atan2(-1.0, 0.0), -FRAC_PI_2);
+        assert_eq!(atan2(1.0, -0.0), FRAC_PI_2);
+        assert_eq!(atan2(f64::INFINITY, 1.0), FRAC_PI_2);
+        assert_eq!(atan2(f64::NEG_INFINITY, 1.0), -FRAC_PI_2);
+        assert_eq!(atan2(1.0, f64::INFINITY), 0.0);
+        assert!(atan2(-1.0, f64::INFINITY).is_sign_negative());
+        assert_eq!(atan2(1.0, f64::NEG_INFINITY), PI);
+        assert_eq!(atan2(f64::INFINITY, f64::INFINITY), 0.25 * PI);
+        assert_eq!(atan2(f64::INFINITY, f64::NEG_INFINITY), 0.75 * PI);
+        assert_eq!(atan2(f64::NEG_INFINITY, f64::INFINITY), -0.25 * PI);
+        assert!(atan2(f64::NAN, 1.0).is_nan());
+        assert!(atan2(1.0, f64::NAN).is_nan());
+        assert!((atan2(1.0, 1.0) - PI / 4.0).abs() < 1e-15);
+        assert!((atan2(1.0, -1.0) - 3.0 * PI / 4.0).abs() < 1e-15);
+        assert!((atan2(-1.0, -1.0) + 3.0 * PI / 4.0).abs() < 1e-15);
+        assert!((atan2(-1.0, 1.0) + PI / 4.0).abs() < 1e-15);
+        // ratio under/overflow must not crash or leave the range
+        assert_eq!(atan2(1e-300, 1e300), 0.0);
+        assert!((atan2(1e300, 1e-300) - FRAC_PI_2).abs() < 1e-15);
+        assert!(atan2(5e-324, 1.0).abs() <= 5e-324);
+    }
+
+    #[test]
+    fn atan2_matches_std_and_round_trips_angles() {
+        let mut g = Lcg(2025);
+        for _ in 0..4000 {
+            let x = g.range(-1.0, 1.0) * 10f64.powi(ri(&mut g, -12, 12) as i32);
+            let y = g.range(-1.0, 1.0) * 10f64.powi(ri(&mut g, -12, 12) as i32);
+            let r = atan2(y, x);
+            assert!(r.abs() <= PI + 1e-15);
+            assert!((r - y.atan2(x)).abs() < 1e-15, "atan2({}, {})", y, x);
+        }
+        for i in -30..=30 {
+            let a = (i as f64) * 0.1;
+            let (s, c) = sin_cos(a);
+            assert!((atan2(s, c) - a).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn exp_ln_special_values() {
+        assert_eq!(exp(0.0), 1.0);
+        assert!(exp(f64::NAN).is_nan());
+        assert_eq!(exp(f64::INFINITY), f64::INFINITY);
+        assert_eq!(exp(f64::NEG_INFINITY), 0.0);
+        assert_eq!(exp(710.0), f64::INFINITY);
+        assert_eq!(exp(-746.0), 0.0);
+        assert!(exp(-745.0) > 0.0 && exp(-745.0) < 1e-323); // subnormal
+        assert!(exp(709.0).is_finite());
+        assert_eq!(ln(1.0), 0.0);
+        assert_eq!(ln(0.0), f64::NEG_INFINITY);
+        assert_eq!(ln(-0.0), f64::NEG_INFINITY);
+        assert!(ln(-1.0).is_nan());
+        assert!(ln(f64::NAN).is_nan());
+        assert_eq!(ln(f64::INFINITY), f64::INFINITY);
+        assert!((ln(2.0) - core::f64::consts::LN_2).abs() < 1e-16);
+        assert!((ln(5e-324) + 744.4400719213812).abs() < 1e-10); // subnormal input
+    }
+
+    #[test]
+    fn exp_ln_match_std_and_invert_each_other() {
+        let mut g = Lcg(808);
+        for _ in 0..4000 {
+            let x = g.range(-700.0, 700.0);
+            assert!(rel_err(exp(x), x.exp()) < 1e-15, "exp({})", x);
+            let y = 10f64.powf(g.range(-300.0, 300.0));
+            assert!(rel_err(ln(y), y.ln()) < 2e-15, "ln({})", y);
+            let z = 1.0 + g.range(-1.0, 1.0) * 1e-3; // accuracy right next to 1
+            assert!(rel_err(ln(z), z.ln()) < 2e-15, "ln({})", z);
+            let w = 10f64.powf(g.range(-10.0, 10.0));
+            assert!(rel_err(exp(ln(w)), w) < 1e-14);
+        }
+    }
+
+    #[test]
+    fn pow_special_cases() {
+        assert_eq!(pow(f64::NAN, 0.0), 1.0);
+        assert_eq!(pow(1.0, f64::NAN), 1.0);
+        assert!(pow(f64::NAN, 1.0).is_nan());
+        assert!(pow(2.0, f64::NAN).is_nan());
+        assert_eq!(pow(-2.0, 3.0), -8.0);
+        assert_eq!(pow(-2.0, 2.0), 4.0);
+        assert_eq!(pow(-2.0, -3.0), -0.125);
+        assert!(pow(-2.0, 0.5).is_nan());
+        assert_eq!(pow(0.0, -1.0), f64::INFINITY);
+        assert_eq!(pow(-0.0, -3.0), f64::NEG_INFINITY);
+        assert_eq!(pow(-0.0, -2.0), f64::INFINITY);
+        assert_eq!(pow(0.0, 2.5), 0.0);
+        assert!(pow(-0.0, 3.0).is_sign_negative());
+        assert_eq!(pow(f64::INFINITY, -1.0), 0.0);
+        assert_eq!(pow(f64::INFINITY, 2.0), f64::INFINITY);
+        assert_eq!(pow(f64::NEG_INFINITY, 3.0), f64::NEG_INFINITY);
+        assert_eq!(pow(f64::NEG_INFINITY, 2.0), f64::INFINITY);
+        assert!(pow(f64::NEG_INFINITY, -3.0).is_sign_negative());
+        assert_eq!(pow(2.0, f64::INFINITY), f64::INFINITY);
+        assert_eq!(pow(0.5, f64::INFINITY), 0.0);
+        assert_eq!(pow(2.0, f64::NEG_INFINITY), 0.0);
+        assert_eq!(pow(-1.0, f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn pow_values_and_accuracy() {
+        assert_eq!(pow(2.0, 10.0), 1024.0);
+        assert_eq!(pow(2.0, -2.0), 0.25);
+        assert_eq!(pow(5.0, 0.0), 1.0);
+        assert_eq!(pow(7.0, 1.0), 7.0);
+        assert!(rel_err(pow(2.0, 0.5), core::f64::consts::SQRT_2) < 1e-15);
+        assert!(rel_err(pow(10.0, -2.0), 0.01) < 1e-15);
+        assert!(rel_err(pow(2.0, 1023.0), 8.98846567431158e307) < 1e-12);
+        assert!(pow(2.0, -1074.0) > 0.0 && pow(2.0, -1074.0) < 1e-323);
+        assert_eq!(pow(10.0, 400.0), f64::INFINITY);
+        assert_eq!(pow(10.0, -400.0), 0.0);
+        assert!(rel_err(pow(-3.0, 17.0), -129140163.0) < 1e-12);
+        assert!(rel_err(pow(-3.0, 18.0), 387420489.0) < 1e-12);
+        // huge integer exponents are even integers: a negative base stays real
+        assert_eq!(pow(-1.0, 1e300), 1.0);
+        let mut g = Lcg(606);
+        for _ in 0..3000 {
+            let x = 10f64.powf(g.range(-3.0, 3.0));
+            let y = g.range(-10.0, 10.0);
+            assert!(rel_err(pow(x, y), x.powf(y)) < 1e-13, "pow({}, {})", x, y);
+            let n = ri(&mut g, -16, 16) as f64;
+            assert!(rel_err(pow(x, n), x.powf(n)) < 1e-14, "pow({}, {})", x, n);
+            let s = -x;
+            assert_eq!(pow(s, 3.0), -pow(x, 3.0));
+        }
+    }
+
+    #[test]
+    fn elementary_functions_are_bit_exact_goldens() {
+        // Golden bit patterns from a Python port that performs the same IEEE
+        // operations in the same order; any platform must reproduce them exactly.
+        assert_eq!(sin(1.0f64).to_bits(), 0x3feaed548f090cee);
+        assert_eq!(cos(1.0f64).to_bits(), 0x3fe14a280fb5068c);
+        assert_eq!(sin(2.5f64).to_bits(), 0x3fe326af0dcfcab0);
+        assert_eq!(cos(2.5f64).to_bits(), 0xbfe9a2f7ef858b7d);
+        assert_eq!(sin(-3.0f64).to_bits(), 0xbfc210386db6d55b);
+        assert_eq!(cos(-3.0f64).to_bits(), 0xbfefae04be85e5d2);
+        assert_eq!(sin(100.0f64).to_bits(), 0xbfe03425b78c4db8);
+        assert_eq!(cos(100.0f64).to_bits(), 0x3feb981dbf665fe0);
+        assert_eq!(sin(12345.678f64).to_bits(), 0xbfe687d5890974a5);
+        assert_eq!(cos(12345.678f64).to_bits(), 0x3fe6b94c3bbe24b8);
+        assert_eq!(sin(1000000.0f64).to_bits(), 0xbfd6664b2568d868);
+        assert_eq!(cos(1000000.0f64).to_bits(), 0x3fedf9df9906d32c);
+        assert_eq!(atan2(1.0f64, 2.0f64).to_bits(), 0x3fddac670561bb4f);
+        assert_eq!(atan2(-3.0f64, -4.0f64).to_bits(), 0xc003fc176b7a8560);
+        assert_eq!(atan2(0.5f64, -0.25f64).to_bits(), 0x4000468a8ace4df6);
+        assert_eq!(exp(0.5f64).to_bits(), 0x3ffa61298e1e069c);
+        assert_eq!(exp(1.0f64).to_bits(), 0x4005bf0a8b14576a);
+        assert_eq!(exp(10.0f64).to_bits(), 0x40d5829dcf950560);
+        assert_eq!(exp(-3.7f64).to_bits(), 0x3f99511fc6871044);
+        assert_eq!(ln(0.5f64).to_bits(), 0xbfe62e42fefa39ef);
+        assert_eq!(ln(2.0f64).to_bits(), 0x3fe62e42fefa39ef);
+        assert_eq!(ln(10.0f64).to_bits(), 0x40026bb1bbb55516);
+        assert_eq!(ln(1e-05f64).to_bits(), 0xc027069e2aa2aa5b);
+        assert_eq!(pow(2.0f64, 0.5f64).to_bits(), 0x3ff6a09e667f3bcc);
+        assert_eq!(pow(10.0f64, 2.5f64).to_bits(), 0x4073c3a4edfa975e);
+        assert_eq!(pow(3.0f64, -4.5f64).to_bits(), 0x3f7d32052b8e89a7);
+    }
+
+    #[test]
+    fn affine_rotation_from_angle() {
+        assert_eq!(Affine::rotation(0.0), Some(Affine::IDENTITY));
+        let r = Affine::rotation(FRAC_PI_2).unwrap_or(Affine::scale(0.0, 0.0));
+        assert!(r.apply(Vec2::new(1.0, 0.0)).approx_eq(Vec2::new(0.0, 1.0), 1e-15));
+        let r = Affine::rotation(PI).unwrap_or(Affine::scale(0.0, 0.0));
+        assert!(r.apply(Vec2::new(1.0, 0.0)).approx_eq(Vec2::new(-1.0, 0.0), 1e-15));
+        assert_eq!(Affine::rotation(f64::NAN), None);
+        assert_eq!(Affine::rotation(f64::INFINITY), None);
+        assert_eq!(Affine::rotation(1e9), None);
+        assert_eq!(Affine::rotation_about(f64::NAN, Vec2::ZERO), None);
+        let c = Vec2::new(5.0, -2.0);
+        let ra = Affine::rotation_about(0.7, c).unwrap_or(Affine::scale(0.0, 0.0));
+        assert!(ra.apply(c).approx_eq(c, 1e-12));
+        assert!(ra.determinant_sign() == Some(1));
+        for i in -30..=30 {
+            let a = (i as f64) * 0.1;
+            let rot = Affine::rotation(a).unwrap_or(Affine::scale(0.0, 0.0));
+            let v = rot.apply(Vec2::new(1.0, 0.0));
+            assert!((atan2(v.y, v.x) - a).abs() < 1e-15);
+            assert!((v.length() - 1.0).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn quadratic_cases() {
+        assert_roots(&solve_quadratic(1.0, -3.0, 2.0), &[1.0, 2.0], 1e-15);
+        assert_roots(&solve_quadratic(1.0, 0.0, -1.0), &[-1.0, 1.0], 1e-15);
+        assert_roots(&solve_quadratic(-2.0, 0.0, 8.0), &[-2.0, 2.0], 1e-15);
+        assert_roots(&solve_quadratic(2.0, -4.0, 0.0), &[0.0, 2.0], 1e-15);
+        assert_roots(&solve_quadratic(1.0, -2.0, 1.0), &[1.0], 1e-15); // exact double root
+        assert_roots(&solve_quadratic(1.0, 0.0, 0.0), &[0.0], 1e-15);
+        assert!(solve_quadratic(1.0, 0.0, 1.0).is_empty());
+        // degenerate: linear, constant, zero, non-finite
+        assert_roots(&solve_quadratic(0.0, 2.0, -4.0), &[2.0], 1e-15);
+        assert!(solve_quadratic(0.0, 0.0, 5.0).is_empty());
+        assert!(solve_quadratic(0.0, 0.0, 0.0).is_empty());
+        assert!(solve_quadratic(f64::NAN, 1.0, 1.0).is_empty());
+        assert!(solve_quadratic(1.0, f64::INFINITY, 1.0).is_empty());
+        // huge and tiny scales
+        assert_roots(&solve_quadratic(1e200, -3e200, 2e200), &[1.0, 2.0], 1e-14);
+        assert_roots(&solve_quadratic(1e-200, -3e-200, 2e-200), &[1.0, 2.0], 1e-14);
+        assert_roots(&solve_quadratic(1e-300, 0.0, -1.0), &[-1e150, 1e150], 1e-14);
+        // cancellation-free: roots 1e-8 and 1e8
+        let r = solve_quadratic(1.0, -1e8, 1.0);
+        assert_eq!(r.len(), 2);
+        assert!(rel_err(r.as_slice()[0], 1e-8) < 1e-14);
+        assert!(rel_err(r.as_slice()[1], 1e8) < 1e-14);
+        // b*b underflows: still the correct pair
+        let r = solve_quadratic(1e300, 1.0, 1e-320);
+        assert!(r.len() == 2 && rel_err(r.as_slice()[0], -1e-300) < 1e-12);
+        // a root that overflows f64 is dropped, not returned as infinity
+        let r = solve_quadratic(5e-324, 1.0, 1e-300);
+        assert!(r.as_slice().iter().all(|v| v.is_finite()));
+        // a double root built from rounded coefficients is still found once
+        let c = poly_from_roots(&[0.1, 0.1]);
+        assert_eq!(solve_quadratic(c[2], c[1], c[0]).len(), 1);
+    }
+
+    #[test]
+    fn cubic_and_quartic_cases() {
+        assert_roots(&solve_cubic(1.0, -6.0, 11.0, -6.0), &[1.0, 2.0, 3.0], 1e-14);
+        assert_roots(&solve_cubic(-1.0, 6.0, -11.0, 6.0), &[1.0, 2.0, 3.0], 1e-14);
+        assert_roots(&solve_cubic(1e100, -6e100, 11e100, -6e100), &[1.0, 2.0, 3.0], 1e-14);
+        assert_roots(&solve_cubic(1.0, 0.0, 0.0, 1.0), &[-1.0], 1e-15);
+        assert_roots(&solve_cubic(1.0, 0.0, 0.0, 0.0), &[0.0], 1e-15);
+        assert_roots(&solve_cubic(1.0, 0.0, 1.0, 0.0), &[0.0], 1e-15);
+        assert_roots(&solve_cubic(1.0, -3.0, 3.0, -1.0), &[1.0], 1e-5); // triple root
+        assert_roots(&solve_cubic(0.0, 1.0, -3.0, 2.0), &[1.0, 2.0], 1e-14); // degree drops
+        let r = solve_cubic(1.0, 0.0, 0.0, -1e-300);
+        assert!(r.len() == 1 && rel_err(r.as_slice()[0], 1e-100) < 1e-12);
+        let r = solve_cubic(1.0, 0.0, 0.0, -1e300);
+        assert!(r.len() == 1 && rel_err(r.as_slice()[0], 1e100) < 1e-12);
+        assert!(solve_cubic(f64::NAN, 1.0, 1.0, 1.0).is_empty());
+        // (x+2)(x+1)(x-1)(x-3) = x^4 - x^3 - 7x^2 + x + 6
+        assert_roots(&solve_quartic(1.0, -1.0, -7.0, 1.0, 6.0), &[-2.0, -1.0, 1.0, 3.0], 1e-13);
+        assert_roots(&solve_quartic(1.0, 0.0, -5.0, 0.0, 4.0), &[-2.0, -1.0, 1.0, 2.0], 1e-14);
+        assert_roots(&solve_quartic(1.0, 0.0, -2.0, 0.0, 1.0), &[-1.0, 1.0], 1e-7); // double roots
+        assert!(solve_quartic(1.0, 0.0, 0.0, 0.0, 1.0).is_empty());
+        assert_roots(&solve_quartic(1.0, 0.0, 0.0, 0.0, 0.0), &[0.0], 1e-15);
+        assert_roots(&solve_quartic(0.0, 0.0, 1.0, 0.0, -1.0), &[-1.0, 1.0], 1e-15);
+    }
+
+    #[test]
+    fn solve_poly_limits_and_intervals() {
+        // invalid / degenerate input
+        assert!(solve_poly(&[1.0, f64::NAN, 1.0]).is_none());
+        assert!(solve_poly(&[1.0, f64::INFINITY]).is_none());
+        assert!(solve_poly(&[0.0; 10]).map(|r| r.is_empty()) == Some(true)); // zero polynomial
+        assert!(solve_poly(&[]).map(|r| r.is_empty()) == Some(true));
+        assert!(solve_poly(&[3.0]).map(|r| r.is_empty()) == Some(true));
+        assert!(solve_poly(&[1.0; 10]).is_none()); // degree 9
+        assert!(solve_poly(&[1.0; 9]).is_some()); // degree 8
+        // exactly-zero leading coefficients are dropped
+        let mut c = vec![-1.0, 0.0, 1.0];
+        c.extend_from_slice(&[0.0; 12]);
+        assert_roots(&solve_poly(&c).unwrap_or(Roots::EMPTY), &[-1.0, 1.0], 1e-15);
+        // intervals
+        let p = [-6.0, 11.0, -6.0, 1.0];
+        assert_roots(&solve_poly_in(&p, 1.5, 2.5).unwrap_or(Roots::EMPTY), &[2.0], 1e-15);
+        assert_roots(&solve_poly_in(&p, 3.0, 3.0).unwrap_or(Roots::EMPTY), &[3.0], 1e-15);
+        assert_roots(&solve_poly_in(&p, 0.0, f64::INFINITY).unwrap_or(Roots::EMPTY), &[1.0, 2.0, 3.0], 1e-14);
+        assert_roots(&solve_poly_in(&p, f64::NEG_INFINITY, 1.0).unwrap_or(Roots::EMPTY), &[1.0], 1e-14);
+        assert!(solve_poly_in(&p, 4.0, 5.0).map(|r| r.is_empty()) == Some(true));
+        assert!(solve_poly_in(&p, 5.0, 4.0).map(|r| r.is_empty()) == Some(true));
+        assert!(solve_poly_in(&p, f64::NAN, 4.0).is_none());
+        // Wilkinson-style: roots 1..8 (ill-conditioned, so a loose tolerance)
+        let w: Vec<f64> = (1..=8).map(|i| i as f64).collect();
+        let c = poly_from_roots(&w);
+        let r = solve_poly(&c).unwrap_or(Roots::EMPTY);
+        assert_roots(&r, &w, 1e-8);
+    }
+
+    #[test]
+    fn solve_poly_random_known_roots() {
+        let mut g = Lcg(1234);
+        for _ in 0..600 {
+            let deg = ri(&mut g, 1, 6) as usize;
+            // well separated roots in about [-5, 5]
+            let step = 10.0 / (deg as f64);
+            let roots: Vec<f64> =
+                (0..deg).map(|i| -5.0 + step * (i as f64 + 0.5) + g.range(-0.3, 0.3)).collect();
+            let c = poly_from_roots(&roots);
+            let got = solve_poly(&c).unwrap_or(Roots::EMPTY);
+            assert_roots(&got, &roots, 1e-8);
+            assert!(got.as_slice().windows(2).all(|p| p[0] < p[1]));
+            // negated polynomial has the same roots
+            let neg: Vec<f64> = c.iter().map(|v| -v).collect();
+            assert_roots(&solve_poly(&neg).unwrap_or(Roots::EMPTY), &roots, 1e-8);
+        }
+        // repeated roots: every true root is found and nothing else is invented
+        for _ in 0..300 {
+            let r0 = g.range(-4.0, 4.0);
+            let r1 = r0 + g.range(1.0, 3.0);
+            let c = poly_from_roots(&[r0, r0, r1]);
+            let got = solve_poly(&c).unwrap_or(Roots::EMPTY);
+            for &w in [r0, r1].iter() {
+                assert!(got.as_slice().iter().any(|v| (v - w).abs() < 1e-6 * (1.0 + w.abs())));
+            }
+            for &v in got.as_slice() {
+                assert!([r0, r1].iter().any(|w| (v - w).abs() < 1e-6 * (1.0 + w.abs())));
+            }
+        }
+    }
+
+    #[test]
+    fn solve_poly_extreme_inputs_do_not_crash() {
+        let big = f64::MAX;
+        let tiny = f64::from_bits(1);
+        let cases: [&[f64]; 6] = [
+            &[big, big, big],
+            &[tiny, tiny, tiny],
+            &[big, tiny, big, tiny],
+            &[1.0, 0.0, 0.0, 0.0, tiny],
+            &[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-300],
+            &[1e300, -1e-300, 1e300, 1e-300, 1.0],
+        ];
+        for c in cases.iter() {
+            if let Some(r) = solve_poly(c) {
+                assert!(r.as_slice().iter().all(|v| v.is_finite()));
+                assert!(r.len() <= MAX_POLY_DEGREE);
+            }
+        }
     }
 }
