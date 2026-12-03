@@ -1,6 +1,6 @@
 # API.md: index of public functions
 
-Units: points. Geometry is `f64`. Updated every session (last: Task 1).
+Units: points. Geometry is `f64`. Updated every session (last: Task 2).
 
 ## math (src/math.rs)
 
@@ -25,7 +25,7 @@ Units: points. Geometry is `f64`. Updated every session (last: Task 1).
 
 ### `Vec2 { x: f64, y: f64 }` (Copy, Default, PartialEq exact)
 - `Vec2::ZERO`, `Vec2::new(x, y)`
-- `dot(self, o) -> f64`, `cross(self, o) -> f64` (not robust; see Task 2)
+- `dot(self, o) -> f64`, `cross(self, o) -> f64` (not robust; use `orient2d` for decisions)
 - `length_sq(self) -> f64`, `length(self) -> f64`, `distance(self, o) -> f64`, `distance_sq(self, o) -> f64`
 - `try_normalize(self, min_len: f64) -> Option<Vec2>`, `normalized(self) -> Option<Vec2>`
 - `perp(self) -> Vec2` (90 degrees counter-clockwise, y up)
@@ -48,6 +48,26 @@ Units: points. Geometry is `f64`. Updated every session (last: Task 1).
 - `contains_point(&self, p: Vec2) -> bool`, `contains_rect(&self, other: &Rect) -> bool`
 - `inflate(&self, d: f64) -> Rect` (negative shrinks; inversion or NaN gives EMPTY)
 - `translate(&self, v: Vec2) -> Rect`
+
+### Orientation predicate (exact sign)
+- `enum Orientation { Clockwise, Collinear, CounterClockwise }` (Copy, Eq): `sign(self) -> i32` (-1, 0, 1), `reversed(self) -> Orientation`
+- `orient2d(a: Vec2, b: Vec2, c: Vec2) -> f64`: sign of `(a-c) x (b-c)`, exact for the given `f64` inputs, no tolerance. `> 0` counter-clockwise (`c` left of `a -> b`, y up), `< 0` clockwise, exactly `0.0` collinear (incl. coincident points). Magnitude is approximate (saturates at `f64::MAX` / smallest subnormal); decide on the sign only. NaN if any coordinate is NaN or infinite. Sign exact when every non-zero coordinate is at least ~2^-400 of the largest |coordinate|; huge/tiny input is rescaled by powers of two so it cannot overflow. Never panics. Adaptive: cheap filter first, exact expansion only when near-degenerate.
+- `orientation(a: Vec2, b: Vec2, c: Vec2) -> Option<Orientation>`: same test; `None` if any coordinate is not finite
+- `diff_of_products(a: f64, b: f64, c: f64, d: f64) -> f64`: `a*b - c*d` with exactly computed products (within a few ulps; exact when the result is representable). Plain formula if an input is not finite or |input| > 1e150.
+
+### `Affine { a, b, c, d, e, f }` (Copy, PartialEq exact; `Default` = identity)
+Layout as PDF/SVG `[a b c d e f]`: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`; `e`, `f` in points. Positive rotation is counter-clockwise (y up).
+- `Affine::IDENTITY`, `Affine::new(a, b, c, d, e, f)`
+- `Affine::translation(v: Vec2)`, `Affine::scale(sx, sy)` (not validated), `Affine::scale_about(sx, sy, center: Vec2)`, `Affine::shear(kx, ky)` (`x' = x + kx*y`, `y' = y + ky*x`, factors not angles)
+- `Affine::rotation_cos_sin(cos, sin) -> Option<Affine>`: rotation about origin, pair normalized; `None` if zero-length or not finite. `Affine::rotation_about_cos_sin(cos, sin, center: Vec2) -> Option<Affine>`. (Angle-based rotation arrives with own sin/cos, Task 3.)
+- `apply(&self, p: Vec2) -> Vec2` (points), `apply_vector(&self, v: Vec2) -> Vec2` (no translation)
+- `then(&self, next: &Affine) -> Affine`: applies `self` first, then `next`
+- `determinant(&self) -> f64` (exact products), `determinant_sign(&self) -> Option<i32>` (exact; `None` if not finite), `is_orientation_reversing(&self) -> bool` (exact `det < 0`)
+- `inverse(&self) -> Option<Affine>`: `None` if exactly singular, not finite, or determinant/inverse under- or overflows; near-singular invertible gives `Some` with large entries. `is_invertible(&self) -> bool`
+- `is_finite(&self) -> bool`, `is_identity(&self) -> bool` (exact), `translation_part(&self) -> Vec2`, `approx_eq(&self, o: &Affine, abs_tol: f64) -> bool`
+- `to_array(&self) -> [f64; 6]`, `Affine::from_array([f64; 6]) -> Affine`, `Affine::from_slice(&[f64]) -> Option<Affine>` (length must be 6); order `[a, b, c, d, e, f]`
+- `transform_rect(&self, r: &Rect) -> Rect`: bounds of the transformed corners; `Rect::EMPTY` if `r` is empty or any corner is not finite
+- Operators: `Affine * Affine` (matrix product: right operand acts first, so `(n * m).apply(p) == n.apply(m.apply(p))`), `Affine * Vec2` (= `apply`)
 
 ## lib (src/lib.rs): C ABI
 All functions return `i32` codes where noted: `0 = OK`, negative = error.
